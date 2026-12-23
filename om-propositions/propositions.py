@@ -14,6 +14,7 @@ Les propositions du store qui ne sont plus dans le scrape récent restent dans l
 
 Usage : propositions.py [--jours 7] [--racine ~/.claude/projects] [--store ~/.claude/propositions/propositions.jsonl]
         propositions.py --sync
+        propositions.py --clore-avant 2026-12-09 --motif "expirée à 14 jours"
         propositions.py --autotest
 """
 import argparse
@@ -24,8 +25,14 @@ import re
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows : pas de verrou
+    fcntl = None
 
 STORE_DEFAUT = str(Path.home() / ".claude" / "propositions" / "propositions.jsonl")
 
@@ -116,7 +123,7 @@ def fusionner(store: dict, items: list) -> tuple:
         elif item.get("ts", "") > store[cle].get("ts", ""):
             # Le scrape ne connait pas le suivi (copiee/lancee) : on le garde, sinon une proposition
             # relancee reapparaitrait dans la liste a chaque rafraichissement.
-            store[cle] = {**{k: store[cle][k] for k in ("copiee", "lancee", "supprimee") if k in store[cle]}, **item}
+            store[cle] = {**{k: store[cle][k] for k in ("copiee", "lancee", "supprimee", "motif") if k in store[cle]}, **item}
     return store, nb_nouveaux
 
 
@@ -144,6 +151,36 @@ def ecrire_store(chemin: str, store: dict) -> None:
             except OSError:
                 pass
         raise
+
+
+@contextmanager
+def verrou(chemin: str):
+    """Un seul processus à la fois entre la lecture et l'écriture du store. Chaque fenêtre ouverte le relit
+    toutes les 30 s : une écriture partie d'une lecture plus ancienne annulerait une clôture."""
+    Path(chemin).parent.mkdir(parents=True, exist_ok=True)
+    with open(chemin + ".lock", "w") as f:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def date_utc(texte: str) -> str:
+    """Date ISO, heure locale si le fuseau manque -> UTC, au format des ts. Une date illisible est refusée."""
+    return datetime.fromisoformat(texte.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def clore(store: dict, avant: str, motif: str, archive: str) -> list:
+    """Ferme les propositions émises avant `avant`, sauf les lancées et les déjà retirées.
+    Marque et non effacement, comme --supprimer. Retourne les fermées. L'archive s'écrit avant le
+    store : un arrêt entre les deux les laisse ouvertes, et la même commande les reprend sans doublon."""
+    maintenant = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    closes = [v for v in store.values()
+              if v.get("ts") and v["ts"] < avant and not v.get("lancee") and not v.get("supprimee")]
+    for v in closes:
+        v["supprimee"], v["motif"] = maintenant, motif
+    if closes:
+        ecrire_store(archive, {**lire_store(archive), **{v["id"]: v for v in closes}})
+    return closes
 
 
 def _norm(t: str) -> str:
@@ -305,7 +342,27 @@ def _autotest() -> None:
     assert expected_id == "e5462e28f206", f"id non stable, attendu e5462e28f206 got {expected_id}"
     print("✓ Test 5 : id stable (sha1 + troncature à 12 char)")
 
-    print("\nautotest propositions.py : OK (5 cas couverts)")
+    # Test 6 : clôture par date — ni les lancées, ni les récentes, ni celles sans date ; archivée ;
+    # survit à un nouveau scrape ; rejouable
+    s6 = {k: {"id": k, "ts": ts} for k, ts in (("vieille", "2026-12-01T08:00:00.000Z"), ("sans-date", ""),
+          ("recente", "2026-12-20T08:00:00.000Z"), ("partie", "2026-12-01T08:00:00.000Z"))}
+    s6["partie"]["lancee"] = {"session": "x"}
+    archive, limite = str(store_dir / "closees.jsonl"), date_utc("2026-12-09T00:00:00Z")
+    assert [v["id"] for v in clore(s6, limite, "expirée", archive)] == ["vieille"]
+    assert lire_store(archive) == {"vieille": s6["vieille"]} and s6["vieille"]["motif"] == "expirée"
+    fusionner(s6, [{"id": "vieille", "ts": "2026-12-02T08:00:00.000Z"}])
+    assert s6["vieille"]["supprimee"] and s6["vieille"]["motif"] == "expirée", "clôture perdue à la fusion"
+    assert clore(s6, limite, "expirée", archive) == [], "une seconde clôture ne change rien"
+    s6["vieille"].pop("supprimee")  # une session en 0.1.0 a réécrit une copie plus ancienne
+    assert len(clore(s6, limite, "expirée", archive)) == 1 and len(lire_store(archive)) == 1, "doublon d'archive"
+    try:
+        date_utc("demain")
+        raise AssertionError("une date illisible doit être refusée")
+    except ValueError:
+        pass
+    print("✓ Test 6 : clôture par date, rejouable")
+
+    print("\nautotest propositions.py : OK (6 cas couverts)")
 
 
 if __name__ == "__main__":
@@ -319,11 +376,15 @@ if __name__ == "__main__":
     a.add_argument("--sync", action="store_true")
     a.add_argument("--supprimer", default="", help="id d'une proposition a retirer des listes (marque, pas effacement)")
     a.add_argument("--marquer", default="", help="id d'une proposition dont la commande vient d'etre copiee")
-    a = a.parse_args()
+    a.add_argument("--clore-avant", type=date_utc, metavar="DATE", help="ferme les propositions emises avant cette date ISO")
+    a.add_argument("--motif", default="", help="raison de la cloture, obligatoire avec --clore-avant")
+    analyse = a
+    a = analyse.parse_args()
+    if a.clore_avant and (not a.motif.strip() or a.clore_avant > datetime.now(timezone.utc).isoformat()):
+        analyse.error("--clore-avant demande une date passee et un --motif")
 
-    # Scraper, lire le store, fusionner, écrire
+    # Scraper, puis lire le store, fusionner et écrire sous verrou
     items_scrape = collecter(Path(a.racine), a.jours)
-    store = lire_store(a.store)
 
     # Ajouter les id au scrape (déjà là, mais on s'assure)
     for item in items_scrape:
@@ -331,28 +392,29 @@ if __name__ == "__main__":
             cle = hashlib.sha1((item["session"] + "\0" + (item["prompt"] or item["titre"])).encode()).hexdigest()[:12]
             item["id"] = cle
 
-    avant = {k: v.get("ts", "") for k, v in store.items()}
-    store, nb_nouveaux = fusionner(store, items_scrape)
-    suivi = 0
-    # Marque et non effacement : le scrape des 3 derniers jours reinjecterait la ligne sinon.
-    if a.supprimer and a.supprimer in store and not store[a.supprimer].get("supprimee"):
-        store[a.supprimer]["supprimee"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        suivi += 1
-    if a.marquer and a.marquer in store and not store[a.marquer].get("copiee"):
-        store[a.marquer]["copiee"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        suivi += 1
-    suivi += marquer_lancements(store, Path(a.racine), max(a.jours, 3))
-    # ponytail: pas de verrou entre sessions concurrentes. os.replace garde le fichier toujours
-    # entier ; une fusion perdue par une ecriture simultanee revient au scrape suivant (30 s).
-    # Verrou de fichier si un jour deux sessions ecrivent vraiment en meme temps.
-    if nb_nouveaux or suivi or any(avant.get(k) != v.get("ts", "") for k, v in store.items()):
-        ecrire_store(a.store, store)
+    with verrou(a.store):
+        store = lire_store(a.store)
+        avant = {k: v.get("ts", "") for k, v in store.items()}
+        store, nb_nouveaux = fusionner(store, items_scrape)
+        suivi = 0
+        # Marque et non effacement : le scrape des 3 derniers jours reinjecterait la ligne sinon.
+        if a.supprimer and a.supprimer in store and not store[a.supprimer].get("supprimee"):
+            store[a.supprimer]["supprimee"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            suivi += 1
+        if a.marquer and a.marquer in store and not store[a.marquer].get("copiee"):
+            store[a.marquer]["copiee"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            suivi += 1
+        suivi += marquer_lancements(store, Path(a.racine), max(a.jours, 3))
+        archive = str(Path(a.store).with_name("propositions-closees.jsonl"))
+        closes = clore(store, a.clore_avant, a.motif, archive) if a.clore_avant else []
+        if nb_nouveaux or suivi or closes or any(avant.get(k) != v.get("ts", "") for k, v in store.items()):
+            ecrire_store(a.store, store)
 
-    if a.sync:
-        # Mode --sync : une seule ligne lisible
-        total = len(store)
+    if a.sync or a.clore_avant:
+        # Une seule ligne lisible
+        ouvertes = sum(1 for v in store.values() if not v.get("lancee") and not v.get("supprimee"))
         s = "nouvelle" if nb_nouveaux == 1 else "nouvelles"
-        print(f"{nb_nouveaux} {s} proposition(s), {total} au total dans {a.store}")
+        print(f"{nb_nouveaux} {s} proposition(s), {len(closes)} fermée(s), {ouvertes} ouverte(s) sur {len(store)} dans {a.store}")
     else:
         # Mode défaut : JSON avec tout le store
         items_tries = sorted((v for v in store.values() if not v.get("supprimee")), key=lambda x: x.get("ts", ""), reverse=True)
