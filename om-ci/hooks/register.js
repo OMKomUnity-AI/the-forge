@@ -16,8 +16,8 @@
 
 const PANE = 'om-ci'
 const COMMANDES = ['ci']
-// 30 s : la CI se mesure en minutes, et chaque tour coute un appel gh par depot (quota 5000/h).
-const VEILLE_MS = 30000
+// 2 min : la CI se mesure en minutes, et chaque tour coute un appel gh par depot, dans chaque session ouverte.
+const VEILLE_MS = 120000
 
 const C = { paper: '#F7F5F0', muted: '#E6E9F2', magenta: '#EF4E9B', teal: '#52C9B4', ciel: '#4AA8D8', or: '#EFC137', saumon: '#E85269' }
 

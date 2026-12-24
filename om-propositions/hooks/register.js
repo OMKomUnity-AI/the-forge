@@ -24,7 +24,7 @@ let items = []          // propositions extraites
 let classement = {}     // id -> { categorie, priorite, raison, doublon_de }
 let statut = ''         // ce que le pane dit en pied : en cours, erreur, cache
 let ouvert = null       // id de la proposition depliee
-const VEILLE_MS = 30000  // relecture des transcripts : 0,8 s de CPU, donc 30 s suffit a paraitre « en direct »
+const VEILLE_MS = 300000  // relecture des transcripts : 2,7 s de CPU par session ouverte (mesure du 24/12/2026), donc 5 min
 
 /** Premier objet JSON de la reponse : Haiku entoure parfois sa sortie d'un bloc ```json. */
 function json(texte) {
@@ -123,20 +123,16 @@ export function register(on) {
   on('session.start', async ($, e, next) => {
     for (const name of COMMANDES) await $.command.register({ name, description: 'Propositions de sessions suivantes des /close, categorisees et priorisees' })
     // Veille permanente, pane ouvert ou non : tout /close d'une session locale (n'importe quel
-    // projet) ecrit son bloc dans son transcript, que ce tour relit. Le premier passage pose la
-    // base sans toast ; les suivants annoncent ce qui est apparu.
-    let base = null
-    $.clock.every(VEILLE_MS, async () => {
+    // projet) ecrit son bloc dans son transcript, que ce tour relit.
+    const veiller = async () => {
       await charger($)
-      const ids = new Set(items.map((i) => i.id))
-      // Plus de toast (fenetres flottantes) : un indicateur de statut permanent + le pane lateral,
-      // ouvert d'office une fois par session des qu'il y a des propositions (>= 144 colonnes).
+      // Ni toast ni pane ouvert d'office : l'indicateur de statut suffit, /propositions ouvre le pane.
       const restantes = items.filter((i) => !i.lancee).length
       $.ui.status(restantes ? restantes + ' propositions · /propositions' : undefined)
-      if (!base && items.length) await $.ui.open({ id: PANE, title: 'Propositions', closeOnEscape: true })
-      base = ids
       $.ui.invalidate('ui.render')
-    })
+    }
+    $.clock.after(15000, veiller) // l'indicateur parait peu apres l'ouverture
+    $.clock.every(VEILLE_MS, veiller)
     return next(e)
   })
 

@@ -63,8 +63,8 @@ pane is closed — a failure that lands while you code should be visible without
 
 ## Cost
 
-No model call, ever. One `gh` call per repo every 30 s, plus one per run that is running or red:
-about 240 calls an hour for two repos, against a 5000/hour quota.
+No model call, ever. One `gh` call per repo every 2 minutes, plus one per run that is running or red:
+about 60 calls an hour for two repos and per open session, against a 5000/hour quota.
 
 ## Tests
 
